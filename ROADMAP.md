@@ -1,34 +1,38 @@
 # Roadmap
 
-> Hardening backlog and feature plans for the Forsman CRM. Public roadmap, prioritized.
-
-## Now (in flight)
-
-- [ ] **WebAuthn / passkeys** as a TOTP alternative for tenants who want phishing-resistant auth.
-- [ ] **Tenant-level audit-log export** (signed PDF + CSV) for SOC 2 / HIPAA evidence requests.
-- [ ] **Per-tenant data-residency selector** (US-East default, EU available) — schema is region-aware; needs UX.
-
-## Next (next quarter)
-
-- [ ] **SOC 2 Type 1 readiness**: formalize the controls already in place into auditor-friendly documentation. Map [SECURITY.md](./SECURITY.md) controls to TSC criteria.
-- [ ] **SSO via SAML / OIDC** for tenants on the enterprise tier.
-- [ ] **Automated DR drill** quarterly: restore a backup to a sandbox and validate the column-level encryption keys.
-- [ ] **Bug bounty program** (private) with a coordinated-disclosure policy.
-
-## Later (research / scoping)
-
-- [ ] **Just-in-time admin access**: tenant_owner grants tenant_admin a time-boxed elevated role for a specific maintenance window.
-- [ ] **Real-time DLP** on the export endpoint to catch accidental PII spills.
-- [ ] **Tenant-level rate-limit overrides** for high-volume integrations.
+> Status and backlog for Forsman CRM, as of December 2026. Items are listed as done only when they exist in the codebase.
 
 ## Done
 
-- [x] OWASP Top 10 baseline coverage (see [SECURITY.md](./SECURITY.md)).
-- [x] Multi-tenant isolation with API + RLS double-enforcement.
-- [x] Refresh-token rotation with reuse-detection.
-- [x] Append-only audit log with FORCE RLS.
-- [x] Stripe webhook signature verification + idempotent processing.
-- [x] STRIDE threat-model first pass (see [THREAT-MODEL.md](./THREAT-MODEL.md)).
-- [x] Backend hardening pass 1 (Q4 2025).
-- [x] Frontend hardening pass 2 (Q1 2026).
-- [x] Payment-integrity hardening pass (Q1 2026).
+- [x] Multi-tenant core: workspaces, members, roles, invitations.
+- [x] CRM modules: contacts, companies, pipeline, calendar, tickets with SLA timers and time tracking, projects, documents, reports, analytics.
+- [x] Read-only client portal through expiring token links.
+- [x] Session security: short-lived access tokens, rotating refresh tokens with reuse detection, sign out everywhere.
+- [x] Two-step verification (TOTP) with secrets encrypted at rest.
+- [x] Database lockdown: row-level security on every table, no client-role grants, drift check in CI.
+- [x] Stripe billing in sandbox mode with verified webhooks and an event ledger.
+- [x] CI pipeline: unit tests, build, bundle secret scan, dependency audit, migrations from scratch, API end-to-end and authorization suites.
+- [x] Three structured hardening passes (127 findings closed), followed by an authorization review and API hardening from staging QA.
+- [x] Account export, deletion, and erasure, with a tested procedure.
+- [x] Encrypted file backups with a restore drill on staging.
+- [x] STRIDE threat model (see [THREAT-MODEL.md](./THREAT-MODEL.md)).
+
+## Now
+
+- [ ] Private beta on staging with a small group of invited testers, using fictional data.
+- [ ] Legal review of the beta agreement and privacy notice.
+
+## Next
+
+- [ ] Production deployment on always-on hosting, with live billing and monitoring.
+- [ ] Static analysis and dynamic scanning in the CI pipeline.
+- [ ] An external penetration test before general availability.
+- [ ] Email delivery and invoice PDFs.
+
+## Later
+
+- [ ] AI assistant and agents with human approval for customer-facing actions. Prototypes exist and are switched off on the beta server.
+- [ ] Passkeys (WebAuthn) as an alternative to TOTP.
+- [ ] Single sign-on (SAML or OIDC).
+- [ ] Integrations with calendars, accounting, and remote monitoring tools.
+- [ ] A SOC 2 readiness assessment once the product has customers.

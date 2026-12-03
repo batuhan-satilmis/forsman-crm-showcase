@@ -1,105 +1,89 @@
 # Architecture
 
-> System architecture, deployment topology, and request lifecycle for the Forsman CRM. No source code is included.
+> How Forsman CRM is put together, as of December 2026. The platform is in closed beta on a staging environment. Production is not deployed yet.
 
-## High-level topology
+## System topology
 
-```mermaid
-flowchart LR
-    user[Browser] -->|HTTPS<br/>HSTS, CSP| fe[React + Vite SPA<br/>Vercel edge]
-    fe -->|JWT<br/>HttpOnly cookie| api[Express API<br/>Railway]
-    api -->|service-role JWT| db[(Supabase PostgreSQL<br/>Row-Level Security)]
-    api -->|signed webhooks| stripe[Stripe]
-    stripe -->|signed events<br/>idempotency keys| api
-    api -->|emails| ses[Email provider]
-    fe -.->|read-only Supabase JWT<br/>RLS-scoped queries| db
-
-    classDef edge fill:#0b5ed7,color:#fff,stroke:#0a58ca
-    classDef secure fill:#198754,color:#fff,stroke:#157347
-    class fe,api edge
-    class db,stripe secure
+```
+                Browser
+                   │  HTTPS
+                   ▼
+        ┌──────────────────────────┐
+        │ Cloudflare Pages          │   static React portal
+        │  + proxy function (/api)  │   adds a shared secret and the client IP
+        └──────────────────────────┘
+                   │  HTTPS
+                   ▼
+        ┌──────────────────────────┐        ┌──────────────────────┐
+        │ Express API (container)   │ ─────► │ Stripe (sandbox)     │
+        │ Render                    │ ◄───── │ signed webhooks      │
+        └──────────────────────────┘        └──────────────────────┘
+            │                  ▲
+            │ service role     │ scheduler tick (bearer secret)
+            ▼                  │
+        ┌───────────────┐   ┌──────────────────────┐
+        │ Supabase      │   │ Cloudflare Worker     │
+        │ PostgreSQL 17 │   │ (cron)                │
+        │ + storage     │   └──────────────────────┘
+        └───────────────┘
 ```
 
-The frontend never has direct write access to the database. All mutations go through the Express API, which enforces RBAC before delegating to Supabase. Read paths can use the Supabase JS client directly, but **only with an RLS-scoped JWT**, so the database itself is the last line of defense if the API layer fails.
-
-## Deployment topology
-
-| Tier | Where | Why |
+| Component | Technology | Responsibility |
 |---|---|---|
-| Static SPA | Vercel | Edge caching, automatic HTTPS, easy preview deploys. |
-| API | Railway | Long-lived Node process, simple env management, regional pinning. |
-| Database | Supabase (managed Postgres) | Built-in RLS, point-in-time recovery, managed backups. |
-| Payments | Stripe | Industry-standard PCI offloading. |
-| Secrets | Railway env + Supabase Vault | No secrets in repo, no secrets in client bundles. |
-| Logs | Railway + Supabase audit tables | Application logs separate from privileged-action audit log. |
+| Portal | React, Vite, Tailwind on Cloudflare Pages | The single-page application. Holds no secrets. |
+| Proxy | Cloudflare Pages Function | Forwards `/api` to the API on the same origin, so cookies stay first-party. Attaches a shared secret and the client IP. |
+| API | Node.js and Express in a container | All business logic, authentication, authorization, validation, and billing. |
+| Database | Supabase PostgreSQL 17 | About 50 tables, 52 migrations. Reached only by the API with the service role. |
+| File storage | Supabase Storage (private buckets) | Documents, logos, avatars. Downloads through signed URLs. |
+| Scheduler | Cloudflare Worker (cron) | Calls a scheduler endpoint with a bearer secret. Missed jobs catch up when the API wakes. |
+| Billing | Stripe | Checkout, customer portal, and webhooks, in sandbox mode. |
+| Monitoring | Sentry | Error reporting with scrubbing, from the API and the portal. |
 
-## Request lifecycle (write path)
+## Request flow
 
-1. **Client → Edge**: SPA sends fetch with HttpOnly session cookie. CSP and HSTS enforced at the edge.
-2. **Edge → API**: Express receives request. Middleware chain runs: rate limiter → CSRF check → JWT verify → tenant resolver → RBAC guard → handler.
-3. **API → DB**: Handler uses a per-request Postgres client whose JWT carries `tenant_id` and `role`. Every query is parameterized; ad-hoc SQL is forbidden by lint rule.
-4. **DB enforcement**: RLS policies on every tenant-scoped table check `tenant_id = auth.tenant()`. If the API ever omits a `WHERE tenant_id =` clause by mistake, the database refuses anyway.
-5. **Audit**: Privileged actions (admin invites, role changes, exports, billing) write to an append-only `audit_log` table inside the same transaction as the action.
-6. **Response**: API returns JSON. No PII fields in URLs, ever.
+1. The browser loads the portal from Cloudflare Pages and calls `/api/...` on the same origin.
+2. The proxy function forwards the request to the API with a shared secret. On staging the API rejects anything that arrives without it, apart from the health check, the scheduler tick, and Stripe webhooks, which authenticate themselves.
+3. The API verifies the access token from an `httpOnly` cookie and, for state-changing requests, the CSRF token.
+4. The API loads the caller's workspace membership and role from the database.
+5. The handler validates input with Zod, checks that every referenced record belongs to the caller's workspace, and runs the query with the service role.
+6. Most mutations write an activity entry.
 
 ## Tenant isolation
 
-Tenant isolation is the single most important property of a B2B SaaS. The Forsman CRM enforces it at **three layers**:
+A workspace is the tenant. Every tenant-scoped table carries a `workspace_id`.
 
-1. **JWT claims**: every API request carries a JWT with `tenant_id`. The API rejects requests where a body parameter or path segment names a different `tenant_id`.
-2. **API-side RBAC**: a `requireTenantMember(roles)` middleware short-circuits the handler before it ever touches the database.
-3. **Database-side RLS**: every tenant-scoped table has a Postgres policy of the form `USING (tenant_id = current_setting('jwt.tenant_id')::uuid)`. RLS is **forced** (`ALTER TABLE ... FORCE ROW LEVEL SECURITY`) so even superusers can't accidentally bypass it from a connection pool with stale settings.
+Isolation is enforced in two places that do different jobs:
 
-A defect at any one layer does not leak data, because the other two layers will catch it. This is the **defense-in-depth** principle applied to the boundary that B2B SaaS most often breaches.
+1. **The API decides who may see what.** The workspace comes from the caller's membership record, never from the request body or path. A shared helper, `assertBelongsToWorkspace`, confirms that a record's `workspace_id` matches before it is read, changed, or linked to another record. The helper throws on a table it does not know, so a new table cannot silently skip the check.
+2. **The database refuses everyone else.** Row-level security is on for every table, and only the service role has policies. The public API key that a browser could see has no privileges at all, so there is no path to the data that bypasses the API.
 
-## Authentication architecture
+This design puts the tenant boundary in application code, which is why it is tested the way it is:
 
-```
-┌─────────────┐    1. POST /auth/login           ┌─────────────┐
-│   Browser   │ ───────────────────────────────► │     API     │
-└─────────────┘                                   └─────────────┘
-       ▲                                                 │
-       │     2a. Set-Cookie: session=…                   │
-       │         HttpOnly, Secure, SameSite=Strict       │
-       │     2b. JSON: { user, tenant, roles }           │
-       └─────────────────────────────────────────────────┘
+- An end-to-end suite creates two workspaces and has one attack the other across contacts, companies, deals, invitations, documents, and more.
+- An authorization matrix runs every role against the routes it should and should not reach.
+- A drift check fails the build if the database lockdown is loosened.
 
-       3. Subsequent requests:
-          - Cookie carries opaque session ID
-          - API derives JWT (short-lived, 15 min) for downstream use
-          - Refresh-token rotation on every refresh
-          - Detected reuse of an old refresh token => session terminated everywhere
-```
+All three run on every push against a database built from migrations.
 
-- **Access tokens**: 15-minute lifetime. Never seen by the browser; held server-side. The browser only sees the opaque session cookie.
-- **Refresh-token rotation**: every refresh issues a new refresh token and invalidates the old one. Reuse of an invalidated token (the classic compromise signal) terminates all sessions for that user.
-- **MFA-ready**: TOTP enrollment lives behind a feature flag and can be required at the tenant level (compliance posture for HIPAA-aware tenants).
+## Data model, in brief
 
-## Data layer
+- **Identity**: users, sessions (refresh token families), consent events, workspace members, invitations.
+- **CRM**: contacts, companies, deals and pipeline stages, conversations (a log of calls, emails, and notes), calendar events.
+- **Service delivery**: tickets with SLA timers, comments, and time entries; projects with members and chat; deliverables; documents with folders and shares.
+- **Billing**: subscriptions, the Stripe event ledger, and a client invoice register.
+- **Operations**: activity log, feedback, and scheduler state.
 
-- **Schema**: all tenant-scoped tables include `tenant_id uuid NOT NULL` and a corresponding RLS policy.
-- **Migrations**: forward-only, reviewed, with rollback scripts kept separately.
-- **PII columns**: encrypted at rest with AES-256-GCM, keys held outside the database (Supabase Vault). Encryption is **column-level**, not just disk-level — a compromised database backup does not yield plaintext PII without the key store.
-- **Backups**: managed nightly snapshots, plus point-in-time recovery (PITR) within the retention window.
+## Environments
 
-## Secrets management
+| Environment | State | Notes |
+|---|---|---|
+| Local and CI | Active | CI builds a throwaway PostgreSQL stack for every run. |
+| Staging | Live | Free hosting tiers. Email is captured to a private outbox instead of being delivered. Stripe sandbox. AI off. Invitation-only accounts. |
+| Production | Not deployed | Waiting on always-on hosting, live billing, monitoring, and legal review. |
 
-- No secret is committed to source control. CI checks block any `*.env` or anything matching common credential regexes.
-- All runtime secrets live in Railway env or Supabase Vault.
-- API keys are scoped to least privilege — the Stripe restricted key the API uses cannot list customers, only operate on the ones it created.
+## Operational safeguards
 
-## Observability
-
-- **Application logs**: structured JSON, shipped from Railway.
-- **Audit log**: separate table, append-only, written in the same transaction as the privileged action. Never deleted, never edited.
-- **Health checks**: `/healthz` (liveness) and `/readyz` (DB connectivity) on the API.
-
-## What's intentionally NOT here
-
-- The schema DDL.
-- Migrations.
-- Any code.
-- Configuration files (Vercel, Railway, Supabase).
-- Sample data fixtures (even fake ones can leak business logic).
-
-This repo is a write-up, not a code drop. If you'd like to discuss the architecture in more depth, [reach out on LinkedIn](https://linkedin.com/in/batuhan-satilmis).
+- The API validates its configuration at startup and exits if a required secret is missing or weak.
+- Migrations are applied by a runner that records each file. CI applies them to a fresh database and also tests an upgrade from an older schema with realistic data.
+- A files backup tool produces GPG-encrypted archives. A restore drill has been run on staging.
+- Runbooks cover backups, rollback, early erasure on request, and end-of-beta deletion.
